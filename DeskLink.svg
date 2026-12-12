@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>DeskLink</title>
+  <g fill="#003ff5">
+    <rect x="305" y="118" width="682" height="507" rx="95"/>
+    <rect x="367" y="180" width="558" height="383" rx="33" fill="#21d4c3"/>
+    <rect x="37" y="291" width="729" height="506" rx="95"/>
+    <path d="M370 787h63v80h-63z"/>
+    <rect x="217" y="841" width="369" height="64" rx="32"/>
+    <rect x="99" y="353" width="605" height="382" rx="33" fill="#fff"/>
+  </g>
+</svg>
