@@ -24,7 +24,7 @@ jobs:
     env:
       BRANCH: build/desklink-11.4.2
       RUN_TAG: ${{ github.run_id }}-${{ github.run_attempt }}
-      PAYLOAD_SHA256: 01403da5d3b46e9feeb5b99f9c9b17d3e4d712aeeae029981b22e71b718bfc53
+      PAYLOAD_SHA256: 434ddc901d971e5fcfa06123f7b7eaf1226737e2d9793d8dc157759fff0036cc
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
@@ -122,7 +122,8 @@ jobs:
             Write-Host "$name : $result"
           }
           if ($failed.Count) {
-            git -C C:\dlb\dl worktree add C:\dlb\base HEAD~1 *>> $log
+            $base = git -C C:\dlb\dl rev-list --max-parents=0 HEAD
+            git -C C:\dlb\dl worktree add C:\dlb\base $base *>> $log
             foreach ($name in $failed) {
               if (!(Test-Path "C:\dlb\base\tests\$name.cs")) { continue }
               $result = Invoke-Fixture 'C:\dlb\base' $name 'base'
