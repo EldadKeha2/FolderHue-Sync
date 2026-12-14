@@ -56,11 +56,14 @@ jobs:
           done
           test -n "$found"
           git show "origin/$BRANCH:handshake/key-$RUN_TAG.bin" > /c/dlb/key.bin
-          openssl pkeyutl -decrypt -inkey /c/dlb/runner.key -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in /c/dlb/key.bin -out /c/dlb/aes.key
-          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass file:/c/dlb/aes.key -in payload/source.tar.enc -out /c/dlb/source.tar.gz
-          echo "$PAYLOAD_SHA256  /c/dlb/source.tar.gz" | sha256sum -c --quiet -
-          tar -xzf /c/dlb/source.tar.gz -C /c/dlb
-          rm -f /c/dlb/source.tar.gz /c/dlb/key.bin /c/dlb/runner.key
+          cp payload/source.tar.enc /c/dlb/source.tar.enc
+          # OpenSSL here is a native Windows program: use paths relative to C:\dlb.
+          cd /c/dlb
+          openssl pkeyutl -decrypt -inkey runner.key -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in key.bin -out aes.key
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass file:aes.key -in source.tar.enc -out source.tar.gz
+          echo "$PAYLOAD_SHA256  source.tar.gz" | sha256sum -c --quiet -
+          tar -xzf source.tar.gz
+          rm -f source.tar.gz source.tar.enc key.bin runner.key
           echo "Encrypted source verified and unpacked."
 
       - name: Install LLVM-MinGW
