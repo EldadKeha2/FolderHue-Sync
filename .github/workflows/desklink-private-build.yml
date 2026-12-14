@@ -1,0 +1,172 @@
+name: DeskLink encrypted Windows build
+
+# Temporary. The application source and every output stay encrypted in this
+# public repository. The runner creates a one-time RSA key, receives the
+# source key encrypted to it, builds and tests, and returns encrypted files.
+# This branch is deleted after use.
+
+on:
+  push:
+    branches: ['build/desklink-11.4.2']
+    paths: ['.github/workflows/desklink-private-build.yml', 'payload/source.tar.enc']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desklink-private-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 170
+    env:
+      BRANCH: build/desklink-11.4.2
+      RUN_TAG: ${{ github.run_id }}-${{ github.run_attempt }}
+      PAYLOAD_SHA256: 01403da5d3b46e9feeb5b99f9c9b17d3e4d712aeeae029981b22e71b718bfc53
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: build/desklink-11.4.2
+          fetch-depth: 1
+          path: channel
+
+      - name: Exchange a one-time key and unpack the encrypted source
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p /c/dlb/out
+          cd "$GITHUB_WORKSPACE/channel"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out /c/dlb/runner.key 2>/dev/null
+          mkdir -p handshake
+          openssl pkey -in /c/dlb/runner.key -pubout -out "handshake/runner-$RUN_TAG.pub"
+          git add handshake
+          git commit -qm "Runner key $RUN_TAG [skip ci]"
+          git push -q origin "HEAD:$BRANCH"
+          found=
+          for i in $(seq 1 150); do
+            git fetch -q --depth=1 origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+            if git cat-file -e "origin/$BRANCH:handshake/key-$RUN_TAG.bin" 2>/dev/null; then found=1; break; fi
+            sleep 8
+          done
+          test -n "$found"
+          git show "origin/$BRANCH:handshake/key-$RUN_TAG.bin" > /c/dlb/key.bin
+          openssl pkeyutl -decrypt -inkey /c/dlb/runner.key -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in /c/dlb/key.bin -out /c/dlb/aes.key
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass file:/c/dlb/aes.key -in payload/source.tar.enc -out /c/dlb/source.tar.gz
+          echo "$PAYLOAD_SHA256  /c/dlb/source.tar.gz" | sha256sum -c --quiet -
+          tar -xzf /c/dlb/source.tar.gz -C /c/dlb
+          rm -f /c/dlb/source.tar.gz /c/dlb/key.bin /c/dlb/runner.key
+          echo "Encrypted source verified and unpacked."
+
+      - name: Install LLVM-MinGW
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = Invoke-RestMethod 'https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest' -Headers @{ Authorization = "Bearer $env:GH_TOKEN" }
+          $asset = $release.assets | Where-Object { $_.name -match '^llvm-mingw-\d+-ucrt-x86_64\.zip$' } | Select-Object -First 1
+          if (!$asset) { throw 'LLVM-MinGW download not found.' }
+          Invoke-WebRequest $asset.browser_download_url -OutFile C:\dlb\llvm.zip
+          New-Item -ItemType Directory -Force C:\dlb\llvm | Out-Null
+          tar -xf C:\dlb\llvm.zip -C C:\dlb\llvm
+          $clang = Get-ChildItem C:\dlb\llvm -Recurse -Filter clang.exe | Where-Object { $_.Directory.Name -eq 'bin' } | Select-Object -First 1
+          "LLVM_MINGW_CLANG=$($clang.FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "PowerShell $($PSVersionTable.PSVersion), $($asset.name), $((& python --version) -join ' ')"
+
+      - name: Build and run the Hub setup tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = 'C:\dlb\out\build.log'
+          $tests = @(
+            'HubSetupResume1142Tests','Build1060Tests','HubSwitch1130Tests','HubStorageLayout1100Tests',
+            'HubFolderLayout1100Tests','HubMediaLayout1100Tests','HubMigration1101Tests','HubMove1130Tests',
+            'HubMemoriesStorage1134Tests','HubMemoriesLayout1134Tests','HubSetupProgress1133Tests','HubSetupBytes1133Tests',
+            'HubSetupEstimate1133Tests','HubFolderProgress1133Tests','HubFolderWizard1100Tests','HubFolderWizard1130Tests',
+            'HubFolderWizard1133Tests','HubFirstSetup1132Tests','HubLayoutFormat1133Tests','HubNotesLayout1133Tests',
+            'HubSectionPaths1101Tests','HubTravel1100Tests','QuickAccessLayout1100Tests','HubDiskChanges1130Tests',
+            'HubPhotoFiles1110Tests','TransferQueue1101Tests','UnfinishedTransfers1101Tests','QuickSend1141Tests',
+            'HubSectionDrop1101Tests','HubTransferRecovery1101Tests')
+          function Invoke-Fixture([string]$tree, [string]$name, [string]$tag) {
+            $exe = "C:\dlb\fixtures\$tag\$name.exe"
+            New-Item -ItemType Directory -Force (Split-Path $exe) | Out-Null
+            "===== $tag $name" | Out-File $log -Append
+            try {
+              & (Join-Path $tree 'Build-Windows.ps1') -TestSource (Join-Path $tree "tests\$name.cs") -TestEntryPoint "FolderIconPilot.$name" -TestOutput $exe *>> $log
+            } catch {
+              ($_ | Out-String) | Out-File $log -Append
+              return 'build failed'
+            }
+            $out = "C:\dlb\out\$tag-$name.out.txt"
+            $err = "C:\dlb\out\$tag-$name.err.txt"
+            $p = Start-Process -FilePath $exe -WorkingDirectory $tree -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
+            $null = $p.Handle
+            if (!$p.WaitForExit(900000)) { try { $p.Kill($true) } catch { }; return 'timed out' }
+            $p.WaitForExit()
+            if ($p.ExitCode -eq 0) { return 'pass' }
+            return "exit $($p.ExitCode)"
+          }
+          $summary = @()
+          $failed = @()
+          foreach ($name in $tests) {
+            $result = Invoke-Fixture 'C:\dlb\dl' $name 'new'
+            if ($result -ne 'pass') { $failed += $name }
+            $summary += "$name : $result"
+            Write-Host "$name : $result"
+          }
+          if ($failed.Count) {
+            git -C C:\dlb\dl worktree add C:\dlb\base HEAD~1 *>> $log
+            foreach ($name in $failed) {
+              if (!(Test-Path "C:\dlb\base\tests\$name.cs")) { continue }
+              $result = Invoke-Fixture 'C:\dlb\base' $name 'base'
+              $summary += "$name on 11.4.1 : $result"
+              Write-Host "$name on 11.4.1 : $result"
+            }
+          }
+          $summary | Out-File C:\dlb\out\tests.txt
+
+      - name: Build Setup, Portable and the private source archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location C:\dlb\dl
+          try {
+            & .\Build-Windows.ps1 -Clang $env:LLVM_MINGW_CLANG -Python (Get-Command python).Source -PrivateSource *>> C:\dlb\out\build.log
+          } catch {
+            ($_ | Out-String) | Out-File C:\dlb\out\build.log -Append
+            throw 'Release build failed. Details are in the encrypted log.'
+          }
+          Get-ChildItem C:\dlb\dl\dist1142 -Recurse -File | ForEach-Object { "$($_.Length) $($_.FullName)" } | Out-File C:\dlb\out\dist.txt
+          'Release build finished.'
+
+      - name: Return encrypted results
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd /c/dlb
+          test -f aes.key || { echo "No key was received."; exit 1; }
+          mkdir -p enc
+          tar -czf out.tar.gz out
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass file:aes.key -in out.tar.gz -out enc/logs.tar.gz.enc
+          if [ -d dl/dist1142 ]; then
+            for f in dl/dist1142/*.exe dl/dist1142/SHA256SUMS.txt dl/dist1142/private/*.zip; do
+              [ -f "$f" ] || continue
+              openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass file:aes.key -in "$f" -out "enc/$(basename "$f").enc"
+            done
+          fi
+          rm -f aes.key
+          cd "$GITHUB_WORKSPACE/channel"
+          git fetch -q --depth=1 origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+          git checkout -q -B results "origin/$BRANCH"
+          mkdir -p "outputs/$RUN_TAG"
+          cp /c/dlb/enc/* "outputs/$RUN_TAG/"
+          git add outputs
+          git commit -qm "Encrypted outputs $RUN_TAG [skip ci]"
+          git push -q origin "HEAD:$BRANCH"
+          echo "Encrypted results returned."
