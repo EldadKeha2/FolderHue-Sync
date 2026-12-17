@@ -1,0 +1,166 @@
+name: DeskLink 13.4.9 encrypted build and release
+
+# Temporary. The source stays encrypted in this public repository. The runner
+# makes a one-time RSA key, receives the source key encrypted to it, runs the
+# offline tests, builds, and publishes v13.4.9 only when every step passed.
+# Logs and the private source archive return encrypted. Deleted after use.
+
+on:
+  push:
+    branches: ['build/desklink-1349']
+    paths: ['.github/workflows/desklink-1349.yml', 'payload/source.tar.enc']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desklink-private-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      BRANCH: build/desklink-1349
+      RUN_TAG: ${{ github.run_id }}-${{ github.run_attempt }}
+      PAYLOAD_SHA256: 988098e70f60371ad0ee2c1fb78208f91ce708f1633edfc6243396f1cd1c2929
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: build/desklink-1349
+          fetch-depth: 1
+          path: channel
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Exchange a one-time key and unpack the encrypted source
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p /c/dlb/out
+          cp "$GITHUB_WORKSPACE/channel/payload/source.tar.enc" /c/dlb/source.tar.enc
+          cd "$GITHUB_WORKSPACE/channel"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p handshake
+          ( cd /c/dlb && openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out runner.key 2>/dev/null && openssl pkey -in runner.key -pubout -out runner.pub )
+          cp /c/dlb/runner.pub "handshake/runner-$RUN_TAG.pub"
+          git add handshake
+          git commit -qm "Runner key $RUN_TAG [skip ci]"
+          git push -q origin "HEAD:$BRANCH"
+          found=
+          for i in $(seq 1 150); do
+            git fetch -q --depth=1 origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+            if git cat-file -e "origin/$BRANCH:handshake/key-$RUN_TAG.bin" 2>/dev/null; then found=1; break; fi
+            sleep 8
+          done
+          test -n "$found"
+          git show "origin/$BRANCH:handshake/key-$RUN_TAG.bin" > /c/dlb/key.bin
+          cd /c/dlb
+          openssl pkeyutl -decrypt -inkey runner.key -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in key.bin -out aes.key
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass file:aes.key -in source.tar.enc -out source.tar.gz
+          echo "$PAYLOAD_SHA256  source.tar.gz" | sha256sum -c --quiet -
+          tar -xzf source.tar.gz
+          rm -f source.tar.gz source.tar.enc key.bin runner.key runner.pub
+          echo "Encrypted source verified and unpacked."
+
+      - name: Get LLVM-MinGW
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force C:\dlb\tools | Out-Null
+          gh release download -R mstorsjo/llvm-mingw --pattern 'llvm-mingw-*-ucrt-x86_64.zip' --dir C:\dlb\tools
+          $zip = Get-ChildItem C:\dlb\tools -Filter *.zip | Select-Object -First 1
+          & 7z x $zip.FullName -oC:\dlb\tools -y | Out-Null
+          if ($LASTEXITCODE) { throw 'Unpacking LLVM-MinGW failed.' }
+          $clang = Get-ChildItem C:\dlb\tools -Recurse -Filter clang.exe | Where-Object { $_.Directory.Name -eq 'bin' } | Select-Object -First 1
+          "LLVM_MINGW_CLANG=$($clang.FullName)" | Out-File $env:GITHUB_ENV -Append
+          "DESKLINK_PYTHON=$((Get-Command python).Source)" | Out-File $env:GITHUB_ENV -Append
+          Write-Host "Using $($zip.Name)"
+
+      - name: Offline tests
+        id: tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSVersionTable.PSVersion.ToString() | Out-File C:\dlb\out\tests.log
+          $tests = 'HubStability1349Tests,MailStagedClient1343Tests,MailStagedFile1343Tests,MailStageHost1343Tests,MailJobs1343Tests,MboxResume1343Tests,HubMailPeer1121Tests,MailTransport1322Tests,MailRecovery1340Tests,MailReceipt1340Tests,MailReconnect1339Tests,MailRetry1338Tests,MailBackground1339Tests,MailImport1322Tests,HubMailArchive1110Tests,TransferQueue1101Tests,HubTransferRecovery1101Tests,HubMailDispatch1341Tests,MailIndex1341Tests,MailAutoRetry1345Tests,MailStopReconnect1347Tests,MailboxReconnect1345Tests,HubStorageRecovery1346Tests,HubMediaLayout1100Tests,HubStorageLayout1100Tests,HubSectionPaths1101Tests,Restart1123Tests,HubFolderLayout1100Tests,RemoteDesktop1210Tests,HubDesktop1210Tests,QuickTransfer1074Tests' -split ','
+          try {
+            & C:\dlb\dlbuilder\Invoke-DeskLinkUnitTests.ps1 -Root C:\dlb\src1347 -Tests $tests -TimeoutSec 300 *>> C:\dlb\out\tests.log
+            'TESTS OK' | Out-File C:\dlb\out\tests.log -Append
+            "ok=1" | Out-File $env:GITHUB_OUTPUT -Append
+            Write-Host 'All selected tests passed.'
+          } catch {
+            ($_ | Out-String) | Out-File C:\dlb\out\tests.log -Append
+            Write-Host 'Some tests failed. Details are in the encrypted log.'
+          }
+          Get-ChildItem C:\dlb\dlbuilder -Recurse -Filter *.log | ForEach-Object {
+            "== $($_.Name)" | Out-File C:\dlb\out\tests.log -Append
+            Get-Content -Raw $_.FullName | Out-File C:\dlb\out\tests.log -Append
+          }
+
+      - name: Build
+        id: build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location C:\dlb\src1347
+          try {
+            & .\Build-Windows.ps1 -PrivateSource -Clang $env:LLVM_MINGW_CLANG -Python $env:DESKLINK_PYTHON *>> C:\dlb\out\build.log
+            $dist = 'C:\dlb\src1347\dist1349'
+            foreach ($n in 'DeskLink-13.4.9-Setup.exe','DeskLink-13.4.9-Portable.exe','SHA256SUMS.txt','private\DeskLink-13.4.9-Windows-Source.zip') {
+              if (!(Test-Path -LiteralPath (Join-Path $dist $n))) { throw "Missing $n" }
+            }
+            Get-Content -Raw (Join-Path $dist 'SHA256SUMS.txt') | Out-File C:\dlb\out\build.log -Append
+            'BUILD OK' | Out-File C:\dlb\out\build.log -Append
+            "ok=1" | Out-File $env:GITHUB_OUTPUT -Append
+            Write-Host 'Build succeeded.'
+          } catch {
+            ($_ | Out-String) | Out-File C:\dlb\out\build.log -Append
+            throw 'Build failed. Details are in the encrypted log.'
+          }
+
+      - name: Publish v13.4.9
+        if: steps.tests.outputs.ok == '1' && steps.build.outputs.ok == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /c/dlb/src1347/dist1349
+          gh release create v13.4.9 DeskLink-13.4.9-Setup.exe DeskLink-13.4.9-Portable.exe SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target main --title "DeskLink 13.4.9" \
+            --notes-file "$GITHUB_WORKSPACE/channel/notes-13.4.9.md" --latest
+          echo "PUBLISHED v13.4.9" >> /c/dlb/out/build.log
+          echo "Published v13.4.9."
+
+      - name: Return encrypted outputs
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd /c/dlb
+          test -f aes.key || { echo "No key was received."; exit 1; }
+          mkdir -p enc
+          if [ -f src1347/dist1349/private/DeskLink-13.4.9-Windows-Source.zip ]; then
+            cp src1347/dist1349/private/DeskLink-13.4.9-Windows-Source.zip src.zip
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass file:aes.key -in src.zip -out enc/source.zip.enc
+            rm -f src.zip
+          fi
+          if [ -f src1347/dist1349/SHA256SUMS.txt ]; then cp src1347/dist1349/SHA256SUMS.txt out/; fi
+          tar -czf out.tar.gz out
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass file:aes.key -in out.tar.gz -out enc/logs.tar.gz.enc
+          rm -f aes.key
+          cd "$GITHUB_WORKSPACE/channel"
+          git fetch -q --depth=1 origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+          git checkout -q -B results "origin/$BRANCH"
+          mkdir -p "outputs/$RUN_TAG"
+          cp /c/dlb/enc/* "outputs/$RUN_TAG/"
+          git add outputs
+          git commit -qm "Encrypted outputs $RUN_TAG [skip ci]"
+          git push -q origin "HEAD:$BRANCH"
+          echo "Encrypted outputs returned."
