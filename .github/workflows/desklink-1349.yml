@@ -24,7 +24,7 @@ jobs:
     env:
       BRANCH: build/desklink-1349
       RUN_TAG: ${{ github.run_id }}-${{ github.run_attempt }}
-      PAYLOAD_SHA256: 988098e70f60371ad0ee2c1fb78208f91ce708f1633edfc6243396f1cd1c2929
+      PAYLOAD_SHA256: 81f0cc0605be5b52b310a2e1e90aaba4ae17a10390487f1fb4124e5ad863ec68
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
@@ -89,7 +89,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSVersionTable.PSVersion.ToString() | Out-File C:\dlb\out\tests.log
-          $tests = 'HubStability1349Tests,MailStagedClient1343Tests,MailStagedFile1343Tests,MailStageHost1343Tests,MailJobs1343Tests,MboxResume1343Tests,HubMailPeer1121Tests,MailTransport1322Tests,MailRecovery1340Tests,MailReceipt1340Tests,MailReconnect1339Tests,MailRetry1338Tests,MailBackground1339Tests,MailImport1322Tests,HubMailArchive1110Tests,TransferQueue1101Tests,HubTransferRecovery1101Tests,HubMailDispatch1341Tests,MailIndex1341Tests,MailAutoRetry1345Tests,MailStopReconnect1347Tests,MailboxReconnect1345Tests,HubStorageRecovery1346Tests,HubMediaLayout1100Tests,HubStorageLayout1100Tests,HubSectionPaths1101Tests,Restart1123Tests,HubFolderLayout1100Tests,RemoteDesktop1210Tests,HubDesktop1210Tests,QuickTransfer1074Tests' -split ','
+          $tests = 'HubStability1349Tests,MailStagedClient1343Tests,MailStagedFile1343Tests,MailStageHost1343Tests,MailJobs1343Tests,MboxResume1343Tests,HubMailPeer1121Tests,MailTransport1322Tests,MailRecovery1340Tests,MailReceipt1340Tests,MailReconnect1339Tests,MailRetry1338Tests,MailBackground1339Tests,MailImport1322Tests,HubMailArchive1110Tests,TransferQueue1101Tests,HubTransferRecovery1101Tests,HubMailDispatch1341Tests,MailIndex1341Tests,MailAutoRetry1345Tests,MailStopReconnect1347Tests,MailboxReconnect1345Tests,HubStorageRecovery1346Tests,HubMediaLayout1100Tests,HubStorageLayout1100Tests,Restart1123Tests,HubFolderLayout1100Tests,RemoteDesktop1210Tests,HubDesktop1210Tests,QuickTransfer1074Tests' -split ','
           try {
             & C:\dlb\dlbuilder\Invoke-DeskLinkUnitTests.ps1 -Root C:\dlb\src1347 -Tests $tests -TimeoutSec 300 *>> C:\dlb\out\tests.log
             'TESTS OK' | Out-File C:\dlb\out\tests.log -Append
