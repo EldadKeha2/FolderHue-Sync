@@ -1,0 +1,72 @@
+name: Publish verified DeskLink 13.4.8
+on:
+  push:
+    branches: ['build/desklink-13.4.8']
+    paths: ['release/13.4.8/ready']
+permissions:
+  contents: read
+concurrency:
+  group: desklink-windows-releases
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'EldadKeha2/FolderHue-Sync' && github.ref == 'refs/heads/build/desklink-13.4.8'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify exact Windows release payload
+        working-directory: release/13.4.8
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat DeskLink-13.4.8-Portable.exe.part-* > DeskLink-13.4.8-Portable.exe
+          echo "97983911cfd9b402e3779aa9535c7982060bb00f3924eee18b1fd11d6443698b  DeskLink-13.4.8-Portable.exe" | sha256sum -c -
+          cat DeskLink-13.4.8-Setup.exe.part-* > DeskLink-13.4.8-Setup.exe
+          echo "f4eef15ec7df739bcc9f67da4f605021a974c57b5233f6cde5cc5c5e225d4b90  DeskLink-13.4.8-Setup.exe" | sha256sum -c -
+          cat SHA256SUMS.txt.part-* > SHA256SUMS.txt
+          echo "9af718dcff8a79409144824f325e49bd10c3643736be49b18f96ea8d151a113f  SHA256SUMS.txt" | sha256sum -c -
+          sha256sum -c SHA256SUMS.txt
+      - name: Upload, verify draft and publish to Updates
+        working-directory: release/13.4.8
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: 'EldadKeha2/FolderHue-Sync'
+        shell: bash
+        run: |
+          set -euo pipefail
+          latest() { gh api "repos/$GH_REPO/releases/latest" --jq .tag_name; }
+          test "$(latest)" = v13.4.7
+          gh release create v13.4.8 --draft --target 5fd24c9966c03f00992253c168d32b81e2e5b2c8 --title "DeskLink 13.4.8" --notes-file notes.md DeskLink-13.4.8-Portable.exe DeskLink-13.4.8-Setup.exe SHA256SUMS.txt
+          id=$(gh release view v13.4.8 --json databaseId --jq .databaseId)
+          gh api "repos/$GH_REPO/releases/$id" > draft.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open("draft.json"))
+          assert d["draft"] and not d["prerelease"] and d["tag_name"] == "v13.4.8"
+          expected = {"DeskLink-13.4.8-Portable.exe":[57468928,"sha256:97983911cfd9b402e3779aa9535c7982060bb00f3924eee18b1fd11d6443698b"],"DeskLink-13.4.8-Setup.exe":[57531392,"sha256:f4eef15ec7df739bcc9f67da4f605021a974c57b5233f6cde5cc5c5e225d4b90"],"SHA256SUMS.txt":[187,"sha256:9af718dcff8a79409144824f325e49bd10c3643736be49b18f96ea8d151a113f"]}
+          assert len(d["assets"]) == len(expected)
+          for a in d["assets"]:
+              assert a["state"] == "uploaded" and expected[a["name"]] == [a["size"],a["digest"]]
+          PY
+          test "$(latest)" = v13.4.7
+          gh release edit v13.4.8 --draft=false --latest
+          test "$(latest)" = v13.4.8
+          gh api "repos/$GH_REPO/releases/latest" > published.json
+          python3 - <<'PY'
+          import json
+          latest = json.load(open("published.json"))
+          draft = json.load(open("draft.json"))
+          assert latest["id"] == draft["id"] and latest["published_at"]
+          assert not latest["draft"] and not latest["prerelease"] and latest["tag_name"] == "v13.4.8"
+          keys = ["name", "state", "size", "digest", "browser_download_url"]
+          items = [{k: a[k] for k in keys} for a in latest["assets"]]
+          assert sorted((a["name"], a["size"], a["digest"]) for a in items) == sorted((a["name"], a["size"], a["digest"]) for a in draft["assets"])
+          receipt = {k: latest[k] for k in ("tag_name", "html_url", "draft", "prerelease", "published_at")}
+          receipt["assets"] = items
+          print("LIVE_DESKLINK_FEED=" + json.dumps(receipt, separators=(",", ":")))
+          PY
