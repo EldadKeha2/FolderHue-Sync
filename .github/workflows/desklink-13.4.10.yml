@@ -1,0 +1,151 @@
+name: Publish verified DeskLink 13.4.10
+on:
+  push:
+    branches: ['build/desklink-13.4.10']
+    paths: ['release/13.4.10/ready']
+permissions:
+  contents: read
+concurrency:
+  group: desklink-windows-releases
+  cancel-in-progress: false
+jobs:
+  windows:
+    if: github.repository == 'EldadKeha2/FolderHue-Sync' && github.ref == 'refs/heads/build/desklink-13.4.10'
+    runs-on: windows-2022
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: release/13.4.10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify the actual managed app inside the portable build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat DeskLink-13.4.10-Portable.exe.part-* > portable.exe
+          echo "a2acc46b9a1645ea8a44620a7db3e2dbb875017535f0f7927902bbbe7839e600  portable.exe" | sha256sum -c -
+          python -c "import pathlib; pathlib.Path('runtime.exe').write_bytes(pathlib.Path('portable.exe').read_bytes()[8192:8192+57052672])"
+          echo "12a421c5ade24cef58aaa5304d2bb46c84e769f322c5bb053d0f568692e76a8e  runtime.exe" | sha256sum -c -
+          curl --retry 3 --fail --location --silent --show-error 'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/0-four-speakers-zh.wav' -o input.wav
+          echo "bedf036caed208386c67b4ef4b11f83d74dd0d420b102163a1c33cd09cde7010  input.wav" | sha256sum -c -
+      - name: Check Windows DPAPI and exercise first-use model downloads from the packaged assembly
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+          $assembly=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes("$pwd\runtime.exe"))
+          if ($assembly.GetName().Version.ToString(3) -ne '13.4.10') { throw 'Version mismatch' }
+          $static=[Reflection.BindingFlags]'Static,Public,NonPublic'
+          $protect=$assembly.GetType('FolderIconPilot.ZoomSecrets',$true).GetMethod('Protect',$static)
+          $sealed=$protect.Invoke($null,@([byte[]](1,2,3,4),'local-test','transfer/test',$true))
+          $restored=$protect.Invoke($null,@($sealed,'local-test','transfer/test',$false))
+          if ([Convert]::ToBase64String($restored) -ne 'AQIDBA==') {throw 'DPAPI test failed'}
+          $download=$assembly.GetType('FolderIconPilot.TranscriptionRuntime',$true).GetMethod('PrepareStandard',$static)
+          $models=[IO.Directory]::CreateDirectory("$pwd\models").FullName
+          $progress=[Action[string]]{param($line) if ($line -notmatch '%') {[Console]::WriteLine($line)}}
+          $download.Invoke($null,@($models,[Threading.CancellationToken]::None,$progress))
+          if ((Get-FileHash "$models\sherpa-speakers\nemo_en_titanet_small.onnx").Hash -ne 'ad4a1802485d8b34c722d2a9d04249662f2ece5d28a7a039063ca22f515a789e') { throw 'Voice model mismatch' }
+          if ((Get-FileHash "$models\sherpa-speakers\sherpa-onnx-pyannote-segmentation-3-0.tar.bz2").Hash -ne '24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488') { throw 'Segmentation mismatch' }
+          foreach ($name in 'speaker_labels.py','speech.py','summarize.py','run_models.py','inventory.tsv') {
+            $out=[IO.File]::Create("$pwd\$name")
+            try {$assembly.GetManifestResourceStream($name).CopyTo($out)} finally {$out.Dispose()}
+          }
+      - name: Exercise the isolated worker on Windows with four public test voices
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $python=(Get-ChildItem "$env:RUNNER_TOOL_CACHE\Python\3.12.*\x64\python.exe" | Select-Object -Last 1).FullName
+          if (!$python) { throw 'Missing Python 3.12 x64' }
+          & $python -m venv smoke
+          if ($LASTEXITCODE) { throw 'venv failed' }
+          @'
+          numpy==2.2.6 --hash=sha256:c1f9540be57940698ed329904db803cf7a402f3fc200bfe599334c9bd84a40b2
+          sherpa-onnx-core==2.0.4 --hash=sha256:c4ae7a06bedc35b52f1278c2dbddd5d33758ae0573a11357bcf87577c8502574
+          sherpa-onnx==2.0.4 --hash=sha256:ede4c032ce527c953138c226e91228ed987c790987b7ac8c11b37da37ef66779
+          '@ | Set-Content -Encoding ascii wheels.txt
+          & .\smoke\Scripts\python.exe -m pip install --only-binary=:all: --require-hashes -r wheels.txt
+          if ($LASTEXITCODE) {throw 'Wheel installation failed'}
+          @'
+          from pathlib import Path
+          import json, sys, wave
+          sys.path.insert(0,str(Path.cwd()))
+          import run_models as worker, speaker_labels as labels
+          p=Path.cwd()
+          cfg={"root":str(p/"models"),"speakerPlan":{"count":4,"engine":"pyannote"}}
+          (p/"request.json").write_text(json.dumps(cfg))
+          with wave.open("input.wav") as f: total=f.getnframes()
+          key=b"smoke"
+          assert worker.protect(worker.protect(b"test",key),key,True)==b"test"
+          turns,code=labels._run(p,"sherpa-speakers",total,print)
+          assert code=="sherpa-speakers" and len({s for a,b,s in turns})==4,(code,len(turns))
+          assert all(0<=a<b<=total for a,b,s in turns)
+          print("Windows CPU speaker identification passed",len(turns),"turns, 4 voices")
+          '@ | Set-Content -Encoding ascii check.py
+          & .\smoke\Scripts\python.exe -I -B check.py
+          if ($LASTEXITCODE) { throw 'Windows speech test failed' }
+  publish:
+    needs: windows
+    if: github.repository == 'EldadKeha2/FolderHue-Sync' && github.ref == 'refs/heads/build/desklink-13.4.10'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify exact Windows release payload
+        working-directory: release/13.4.10
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat DeskLink-13.4.10-Portable.exe.part-* > DeskLink-13.4.10-Portable.exe
+          echo "a2acc46b9a1645ea8a44620a7db3e2dbb875017535f0f7927902bbbe7839e600  DeskLink-13.4.10-Portable.exe" | sha256sum -c -
+          cat DeskLink-13.4.10-Setup.exe.part-* > DeskLink-13.4.10-Setup.exe
+          echo "9fc3d878ac6839c43480151226acff51298b5b7f7ae56feaa80b1a51df8995b7  DeskLink-13.4.10-Setup.exe" | sha256sum -c -
+          cat SHA256SUMS.txt.part-* > SHA256SUMS.txt
+          echo "277bb629f042335d7f7d252d759024900f936c4ad93db8f8f653a85721e11e68  SHA256SUMS.txt" | sha256sum -c -
+          sha256sum -c SHA256SUMS.txt
+      - name: Upload, verify draft and publish to Updates
+        working-directory: release/13.4.10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: 'EldadKeha2/FolderHue-Sync'
+        shell: bash
+        run: |
+          set -euo pipefail
+          latest() { gh api "repos/$GH_REPO/releases/latest" --jq .tag_name; }
+          test "$(latest)" = v13.4.9
+          gh release create v13.4.10 --draft --target 5fd24c9966c03f00992253c168d32b81e2e5b2c8 --title "DeskLink 13.4.10" --notes-file notes.md DeskLink-13.4.10-Portable.exe DeskLink-13.4.10-Setup.exe SHA256SUMS.txt
+          id=$(gh release view v13.4.10 --json databaseId --jq .databaseId)
+          gh api "repos/$GH_REPO/releases/$id" > draft.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open("draft.json"))
+          assert d["draft"] and not d["prerelease"] and d["tag_name"] == "v13.4.10"
+          expected = {"DeskLink-13.4.10-Portable.exe":[57510912,"sha256:a2acc46b9a1645ea8a44620a7db3e2dbb875017535f0f7927902bbbe7839e600"],"DeskLink-13.4.10-Setup.exe":[57573376,"sha256:9fc3d878ac6839c43480151226acff51298b5b7f7ae56feaa80b1a51df8995b7"],"SHA256SUMS.txt":[189,"sha256:277bb629f042335d7f7d252d759024900f936c4ad93db8f8f653a85721e11e68"]}
+          assert len(d["assets"]) == len(expected)
+          for a in d["assets"]:
+              assert a["state"] == "uploaded" and expected[a["name"]] == [a["size"],a["digest"]]
+          PY
+          test "$(latest)" = v13.4.9
+          gh release edit v13.4.10 --draft=false --latest
+          test "$(latest)" = v13.4.10
+          gh api "repos/$GH_REPO/releases/latest" > published.json
+          python3 - <<'PY'
+          import json
+          latest = json.load(open("published.json"))
+          draft = json.load(open("draft.json"))
+          assert latest["id"] == draft["id"] and latest["published_at"]
+          assert not latest["draft"] and not latest["prerelease"] and latest["tag_name"] == "v13.4.10"
+          keys = ["name", "state", "size", "digest", "browser_download_url"]
+          items = [{k: a[k] for k in keys} for a in latest["assets"]]
+          assert sorted((a["name"], a["size"], a["digest"]) for a in items) == sorted((a["name"], a["size"], a["digest"]) for a in draft["assets"])
+          receipt = {k: latest[k] for k in ("tag_name", "html_url", "draft", "prerelease", "published_at")}
+          receipt["assets"] = items
+          print("LIVE_DESKLINK_FEED=" + json.dumps(receipt, separators=(",", ":")))
+          PY
