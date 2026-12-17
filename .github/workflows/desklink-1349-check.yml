@@ -1,0 +1,99 @@
+name: DeskLink 13.4.9 encrypted compile check
+
+# Temporary. The source and every output stay encrypted in this public
+# repository. The runner makes a one-time RSA key, receives the source key
+# encrypted to it, compiles, and returns only encrypted logs.
+# This branch is deleted after use.
+
+on:
+  push:
+    branches: ['build/desklink-1349-check']
+    paths: ['.github/workflows/desklink-1349-check.yml', 'payload/source.tar.enc']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desklink-private-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      BRANCH: build/desklink-1349-check
+      RUN_TAG: ${{ github.run_id }}-${{ github.run_attempt }}
+      PAYLOAD_SHA256: 77d9b085a6147037148425562a525769e1576bb72cc0bbd4ef1b0d87b9f7aaf7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: build/desklink-1349-check
+          fetch-depth: 1
+          path: channel
+
+      - name: Exchange a one-time key and unpack the encrypted source
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p /c/dlb/out
+          cd "$GITHUB_WORKSPACE/channel"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out /c/dlb/runner.key 2>/dev/null
+          mkdir -p handshake
+          openssl pkey -in /c/dlb/runner.key -pubout -out "handshake/runner-$RUN_TAG.pub"
+          git add handshake
+          git commit -qm "Runner key $RUN_TAG [skip ci]"
+          git push -q origin "HEAD:$BRANCH"
+          found=
+          for i in $(seq 1 150); do
+            git fetch -q --depth=1 origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+            if git cat-file -e "origin/$BRANCH:handshake/key-$RUN_TAG.bin" 2>/dev/null; then found=1; break; fi
+            sleep 8
+          done
+          test -n "$found"
+          git show "origin/$BRANCH:handshake/key-$RUN_TAG.bin" > /c/dlb/key.bin
+          openssl pkeyutl -decrypt -inkey /c/dlb/runner.key -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in /c/dlb/key.bin -out /c/dlb/aes.key
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass file:/c/dlb/aes.key -in payload/source.tar.enc -out /c/dlb/source.tar.gz
+          echo "$PAYLOAD_SHA256  /c/dlb/source.tar.gz" | sha256sum -c --quiet -
+          tar -xzf /c/dlb/source.tar.gz -C /c/dlb
+          rm -f /c/dlb/source.tar.gz /c/dlb/key.bin /c/dlb/runner.key
+          echo "Encrypted source verified and unpacked."
+
+      - name: Compile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location C:\dlb\src1347
+          try {
+            & .\Build-Windows.ps1 -CompileOnly *>> C:\dlb\out\build.log
+            'COMPILE OK' | Out-File C:\dlb\out\build.log -Append
+            Write-Host 'Compile succeeded.'
+          } catch {
+            ($_ | Out-String) | Out-File C:\dlb\out\build.log -Append
+            throw 'Compile failed. Details are in the encrypted log.'
+          }
+
+      - name: Return encrypted log
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd /c/dlb
+          test -f aes.key || { echo "No key was received."; exit 1; }
+          mkdir -p enc
+          tar -czf out.tar.gz out
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass file:aes.key -in out.tar.gz -out enc/logs.tar.gz.enc
+          rm -f aes.key
+          cd "$GITHUB_WORKSPACE/channel"
+          git fetch -q --depth=1 origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+          git checkout -q -B results "origin/$BRANCH"
+          mkdir -p "outputs/$RUN_TAG"
+          cp /c/dlb/enc/* "outputs/$RUN_TAG/"
+          git add outputs
+          git commit -qm "Encrypted outputs $RUN_TAG [skip ci]"
+          git push -q origin "HEAD:$BRANCH"
+          echo "Encrypted log returned."
