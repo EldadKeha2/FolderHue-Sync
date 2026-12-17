@@ -1,0 +1,2 @@
+cde4ac2b6fbcfab0cb76f64ec814224fae82ffb16050fe5490708f1909d38c01  DeskLink-13.4.7-Portable.exe
+ee3588c48cd9cb2250645aff041e942c76a62df5c78c5945e35b9f5cfb7c8f3a  DeskLink-13.4.7-Setup.exe
